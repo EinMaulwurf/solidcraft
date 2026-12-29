@@ -21,15 +21,15 @@ fn document(bytes: &[u8], strict: bool) -> Result<Value> {
     Ok(serde_json::from_slice(&archive.limited_part("document.json", 32 << 20)?)?)
 }
 
-fn index<'a>(doc: &'a Value, field: &str) -> Result<BTreeMap<String, &'a Value>> {
+fn index<'a>(doc: &'a Value, field: &str) -> Result<BTreeMap<String, (usize, &'a Value)>> {
     let mut map = BTreeMap::new();
-    for row in doc[field].as_array().ok_or("missing design array")? {
+    for (position, row) in doc[field].as_array().ok_or("missing design array")?.iter().enumerate() {
         let key = if field == "params" {
             row["name"].as_str().ok_or("unnamed parameter")?.to_owned()
         } else {
             row["id"].as_u64().ok_or("invalid feature ID")?.to_string()
         };
-        if map.insert(key, row).is_some() {
+        if map.insert(key, (position, row)).is_some() {
             return Err(format!("ambiguous identity in {field}").into());
         }
     }
@@ -44,9 +44,13 @@ fn differences(base: &Value, left: &Value, right: &Value, field: &str) -> Result
     for key in base.keys().chain(left.keys()).chain(right.keys()).collect::<BTreeSet<_>>() {
         let (old, a, b) = (base.get(key), left.get(key), right.get(key));
         if old != a || old != b {
-            rows.push(json!({"key":key,"base":old,"left":a,"right":b,
-                "ambiguous":old.is_none() && a.is_some() && b.is_some(),
-                "conflict":a!=old && b!=old && a!=b}));
+            rows.push(json!({
+                "key": key,
+                "base": old.map(|(_,v)|v), "left": a.map(|(_,v)|v), "right": b.map(|(_,v)|v),
+                "positions": {"base":old.map(|(i,_)|i), "left":a.map(|(i,_)|i), "right":b.map(|(i,_)|i)},
+                "ambiguous": old.is_none() && a.is_some() && b.is_some(),
+                "conflict": a!=old && b!=old && a!=b
+            }));
         }
     }
     Ok(rows)
@@ -190,6 +194,10 @@ mod tests {
         assert!(plan(&base, &a, &b, &[]).is_err());
         b["features"] = json!([{"id":2},{"id":2}]);
         assert!(differences(&base, &a, &b, "features").is_err());
+        let ordered = json!({"features":[{"id":1},{"id":2}]});
+        let moved = json!({"features":[{"id":2},{"id":1}]});
+        let rows = differences(&ordered, &ordered, &moved, "features")?;
+        assert_eq!(rows[0]["positions"], json!({"base":0,"left":0,"right":1}));
         let mut changed = base.clone();
         changed["params"][0]["unit"] = "cm".into();
         assert!(plan(&base, &base, &changed, &[]).is_err());

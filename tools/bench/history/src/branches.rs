@@ -56,8 +56,12 @@ impl Store<'_> {
         if bytes.len() > LIMIT {
             return Err("too many refs".into());
         }
+        self.replace_refs(|file| file.write_all(&bytes))
+    }
+
+    fn replace_refs(&self, write: impl FnOnce(&mut NamedTempFile) -> std::io::Result<()>) -> Result<()> {
         let mut tmp = NamedTempFile::new_in(self.0)?;
-        tmp.write_all(&bytes)?;
+        write(&mut tmp)?;
         tmp.as_file().sync_all()?;
         tmp.persist(self.0.join("refs.json"))?;
         Ok(())
@@ -233,6 +237,36 @@ pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::tests::package;
+
+    #[test]
+    fn unpublished_commits_and_partial_ref_writes_leave_old_heads_readable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let root = store.save(&package(b'0')?, None, Some("root"), false)?;
+        store.start(&root)?;
+        run(Store(dir.path()), "branch", &["agent".into(), root.clone()])?;
+        // Simulate exit after writing a commit and part of the next refs file.
+        let next = store.save(&package(b'1')?, Some(&root), Some("candidate"), false)?;
+        let mut candidate = store.refs()?;
+        candidate.heads.insert("agent".into(), next.clone());
+        let bytes = serde_json::to_vec(&candidate)?;
+        let prefix = &bytes[..bytes.len() / 2];
+        std::fs::write(dir.path().join(".tmp-interrupted"), prefix)?;
+        let reopened = Store(dir.path());
+        reopened.refs()?.check("agent", &root)?;
+        let result = reopened.replace_refs(|tmp| {
+            tmp.write_all(prefix)?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert!(result.is_err());
+        reopened.refs()?.check("agent", &root)?;
+        assert_eq!(reopened.restore(&root)?, package(b'0')?);
+        reopened.advance("agent", &root, None, &next)?;
+        reopened.refs()?.check("agent", &next)?;
+        reopened.refs()?.check(MAIN, &root)?;
+        Ok(())
+    }
 
     #[test]
     fn race_protection_pins_and_non_destructive_restore() -> Result<()> {
