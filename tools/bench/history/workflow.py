@@ -76,6 +76,15 @@ def workflow(bench, cli, work):
     assert log[merged]["parents"] == [wide, tall]
     assert set(log) == {root, wide, tall, merged}
     assert refs()["heads"]["Main"] == root
+    call("branch", "partial", root)
+    picked = call("pick", "partial", root, "width", merged, "rise")
+    entry = next(row["commit"] for row in map(json.loads, call("log", picked).splitlines()) if row["id"] == picked)
+    assert entry["parents"] == [root] and entry["picked_from"] == merged
+    assert call("base", picked, merged) == root
+    diff = json.loads(call("compare", root, picked))
+    assert [row["key"] for row in diff["params"]] == ["rise"]
+    complete = call("merge", "partial", picked, "width", merged)
+    assert not json.loads(call("compare", complete, merged))["params"]
     call("accept", "Main", root, "width", merged)
     result = work / "merged.sc"
     assert call("checkout", "Main", result) == merged

@@ -60,7 +60,7 @@ pub fn compare(store: &Store<'_>, a: &str, b: &str) -> Result<Value> {
     Ok(json!({"base":id,"left":a,"right":b,
         "params":differences(&base,&left,&right,"params")?,
         "features":differences(&base,&left,&right,"features")?,
-        "merge_error":plan(&base,&left,&right).err().map(|e|e.to_string())}))
+        "merge_error":plan(&base, &left, &right, &[]).err().map(|e|e.to_string())}))
 }
 
 // Strip only existing user expressions. Everything else, including order, units,
@@ -81,17 +81,21 @@ fn expressions(doc: &Value) -> Result<(Value, BTreeMap<String, String>)> {
     Ok((shape, values))
 }
 
-fn plan(base: &Value, left: &Value, right: &Value) -> Result<(Value, BTreeMap<String, String>)> {
+fn plan(base: &Value, left: &Value, right: &Value, names: &[String]) -> Result<(Value, BTreeMap<String, String>)> {
     let (shape, original) = expressions(base)?;
     let (a, ours) = expressions(left)?;
     let (b, theirs) = expressions(right)?;
     if shape != a || shape != b {
         return Err("only edits to existing user parameter expressions can merge".into());
     }
+    let selected: BTreeSet<_> = names.iter().map(String::as_str).collect();
     let mut changes = BTreeMap::new();
     let mut expected = left.clone();
     for p in expected["params"].as_array_mut().ok_or("missing parameters")? {
         let name = p["name"].as_str().ok_or("missing name")?;
+        if !selected.is_empty() && !selected.contains(name) {
+            continue;
+        }
         let Some(old) = original.get(name) else { continue };
         let new = theirs.get(name).ok_or("missing parameter")?;
         let current = ours.get(name).ok_or("missing parameter")?;
@@ -103,19 +107,22 @@ fn plan(base: &Value, left: &Value, right: &Value) -> Result<(Value, BTreeMap<St
             p["expr"] = new.clone().into();
         }
     }
+    if !names.is_empty() && changes.len() != names.len() {
+        return Err("select distinct incoming parameter changes".into());
+    }
     Ok((expected, changes))
 }
 
-pub fn merge(store: &Store<'_>, a: &str, b: &str) -> Result<Vec<u8>> {
+pub fn merge(store: &Store<'_>, a: &str, b: &str, names: &[String]) -> Result<Vec<u8>> {
     let id = store.base(a, b)?;
-    if id == a || id == b {
+    if (id == a && names.is_empty()) || id == b {
         return Err("already related by ancestry; use accept for a fast-forward".into());
     }
     let base = document(&store.restore(&id)?, true)?;
     let input = store.restore(a)?;
     let left = document(&input, true)?;
     let right = document(&store.restore(b)?, true)?;
-    let (expected, changes) = plan(&base, &left, &right)?;
+    let (expected, changes) = plan(&base, &left, &right, names)?;
     let bytes = rebuild(&input, &expected, &changes)?;
     if document(&bytes, true)? != expected {
         return Err("engine save differs from the planned document".into());
@@ -180,15 +187,15 @@ mod tests {
         a["features"] = json!([{"id":2,"name":"Box"}]);
         b["features"] = json!([{"id":2,"name":"Cylinder"}]);
         assert_eq!(differences(&base, &a, &b, "features")?[0]["ambiguous"], true);
-        assert!(plan(&base, &a, &b).is_err());
+        assert!(plan(&base, &a, &b, &[]).is_err());
         b["features"] = json!([{"id":2},{"id":2}]);
         assert!(differences(&base, &a, &b, "features").is_err());
         let mut changed = base.clone();
         changed["params"][0]["unit"] = "cm".into();
-        assert!(plan(&base, &base, &changed).is_err());
+        assert!(plan(&base, &base, &changed, &[]).is_err());
         changed = base.clone();
         changed["params"][0]["expr"] = "11 mm".into();
-        let (expected, changes) = plan(&base, &changed, &changed)?;
+        let (expected, changes) = plan(&base, &changed, &changed, &[])?;
         assert_eq!(expected, changed);
         assert!(changes.is_empty());
         Ok(())

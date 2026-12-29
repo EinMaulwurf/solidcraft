@@ -96,6 +96,8 @@ pub struct Commit {
     pub format: u32,
     pub snapshot: String,
     pub parents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked_from: Option<String>,
     pub author: String,
     pub unix_ms: u128,
     pub description: String,
@@ -149,6 +151,7 @@ impl Store<'_> {
                 format: 0,
                 snapshot: id.into(),
                 parents: old.parent.into_iter().collect(),
+                picked_from: None,
                 author: String::new(),
                 unix_ms: 0,
                 description: old.label.clone().unwrap_or_default(),
@@ -163,7 +166,15 @@ impl Store<'_> {
         Ok(commit)
     }
 
-    pub fn record_commit(&self, snapshot: &str, parents: &[&str], description: &str, label: Option<&str>, rebuild: bool) -> Result<String> {
+    pub fn record_commit(
+        &self,
+        snapshot: &str,
+        parents: &[&str],
+        description: &str,
+        label: Option<&str>,
+        rebuild: bool,
+        picked_from: Option<&str>,
+    ) -> Result<String> {
         let author = std::env::var("HISTORY_AUTHOR").unwrap_or_else(|_| "local".into());
         if parents.len() > 2 || description.trim().is_empty() || description.len() > 1024 || author.trim().is_empty() || author.len() > 256 {
             return Err("invalid commit metadata".into());
@@ -175,6 +186,7 @@ impl Store<'_> {
             format: 1,
             snapshot: snapshot.into(),
             parents: parents.iter().map(|p| p.to_string()).collect(),
+            picked_from: picked_from.map(String::from),
             author,
             unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
             description: description.into(),
@@ -210,7 +222,7 @@ impl Store<'_> {
             return Err("a named version needs a full save and a label of 1–256 bytes".into());
         }
         let snapshot = self.snapshot(source, rebuild)?;
-        self.record_commit(&snapshot, parent.as_slice(), label.unwrap_or("Checkpoint"), label, rebuild)
+        self.record_commit(&snapshot, parent.as_slice(), label.unwrap_or("Checkpoint"), label, rebuild, None)
     }
 
     pub fn snapshot(&self, source: &[u8], rebuild: bool) -> Result<String> {

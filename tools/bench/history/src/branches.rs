@@ -129,15 +129,11 @@ impl Store<'_> {
         })
     }
 
-    pub fn commit_file(&self, branch: &str, expected: &str, bytes: &[u8], description: &str, source: Option<(&str, &str)>) -> Result<String> {
+    fn commit_file(&self, branch: &str, expected: &str, bytes: &[u8], description: &str) -> Result<String> {
         self.editable(branch, expected)?;
-        let mut parents = vec![expected];
-        if let Some((_, id)) = source {
-            parents.push(id);
-        }
         let snapshot = self.snapshot(bytes, false)?;
-        let id = self.record_commit(&snapshot, &parents, description, None, false)?;
-        self.advance(branch, expected, source, &id)?;
+        let id = self.record_commit(&snapshot, &[expected], description, None, false, None)?;
+        self.advance(branch, expected, None, &id)?;
         Ok(id)
     }
 
@@ -153,11 +149,18 @@ impl Store<'_> {
 pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
     match (cmd, args) {
         ("compare", [a, b]) => println!("{}", crate::merge::compare(&store, a, b)?),
-        ("merge", [branch, a, source, b]) => {
+        ("merge" | "pick", [branch, a, source, b, names @ ..]) if (cmd == "merge") == names.is_empty() => {
             store.editable(branch, a)?;
             store.refs()?.check(source, b)?;
-            let bytes = crate::merge::merge(&store, a, b)?;
-            println!("{}", store.commit_file(branch, a, &bytes, &format!("Merge {source}"), Some((source, b)))?);
+            let bytes = crate::merge::merge(&store, a, b, names)?;
+            let snapshot = store.snapshot(&bytes, false)?;
+            let id = if names.is_empty() {
+                store.record_commit(&snapshot, &[a, b], &format!("Merge {source}"), None, false, None)?
+            } else {
+                store.record_commit(&snapshot, &[a], &format!("Pick {} from {source}", names.join(", ")), None, false, Some(b))?
+            };
+            store.advance(branch, a, Some((source, b)), &id)?;
+            println!("{id}");
         }
         ("init", [id]) => store.start(id)?,
         ("refs", []) => println!("{}", serde_json::to_string(&store.refs()?)?),
@@ -186,14 +189,14 @@ pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
             println!("{id}");
         }
         ("commit", [branch, expected, description, file]) => {
-            println!("{}", store.commit_file(branch, expected, &read(Path::new(file), 256 << 20)?, description, None)?);
+            println!("{}", store.commit_file(branch, expected, &read(Path::new(file), 256 << 20)?, description)?);
         }
         ("revert", [branch, expected, id]) => {
             store.editable(branch, expected)?;
             if !store.ancestors(expected)?.contains(id) {
                 return Err("not an ancestor".into());
             }
-            println!("{}", store.commit_file(branch, expected, &store.full(id)?, &format!("Restore {id}"), None)?);
+            println!("{}", store.commit_file(branch, expected, &store.full(id)?, &format!("Restore {id}"))?);
         }
         ("accept", [branch, expected, from, reviewed]) => store.accept(branch, expected, from, reviewed)?,
         ("base", [a, b]) => println!("{}", store.base(a, b)?),
@@ -222,13 +225,13 @@ mod tests {
         store.start(&root)?;
         let design = store.refs()?.design;
         assert!(store.start(&root).is_err());
-        assert!(store.commit_file(MAIN, &root, &bytes, "direct", None).is_err());
+        assert!(store.commit_file(MAIN, &root, &bytes, "direct").is_err());
         run(Store(dir.path()), "branch", &["agent".into(), root.clone()])?;
         run(Store(dir.path()), "pin", &["original".into(), root.clone()])?;
         let barrier = std::sync::Barrier::new(2);
         let write = |name: &str| {
             barrier.wait();
-            store.commit_file("agent", &root, &bytes, name, None).map_err(|e| e.to_string())
+            store.commit_file("agent", &root, &bytes, name).map_err(|e| e.to_string())
         };
         let (a, b) = std::thread::scope(|scope| {
             let other = scope.spawn(|| write("one"));
@@ -239,7 +242,7 @@ mod tests {
         store.refs()?.check("agent", &winner)?;
         assert!(store.accept(MAIN, &root, "agent", &root).is_err());
         store.accept(MAIN, &root, "agent", &winner)?;
-        let tip = store.commit_file("agent", &winner, &package(b'1')?, "edit", None)?;
+        let tip = store.commit_file("agent", &winner, &package(b'1')?, "edit")?;
         assert!(store.accept(MAIN, &root, "agent", &tip).is_err());
         run(Store(dir.path()), "revert", &["agent".into(), tip.clone(), root.clone()])?;
         let refs = store.refs()?;
@@ -263,8 +266,8 @@ mod tests {
         let a = store.save(&bytes, Some(&root), Some("a"), false)?;
         let b = store.save(&bytes, Some(&root), Some("b"), false)?;
         let snap = store.commit(&root)?.snapshot;
-        let x = store.record_commit(&snap, &[&a, &b], "x", None, false)?;
-        let y = store.record_commit(&snap, &[&b, &a], "y", None, false)?;
+        let x = store.record_commit(&snap, &[&a, &b], "x", None, false, None)?;
+        let y = store.record_commit(&snap, &[&b, &a], "y", None, false, None)?;
         assert_eq!(store.base(&x, &b)?, b);
         assert!(store.base(&x, &y).is_err());
         Ok(())
