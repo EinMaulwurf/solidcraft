@@ -65,18 +65,42 @@ fn put(dir: &Path, bytes: &[u8]) -> Result<String> {
     if path.try_exists()? {
         checked(dir, &id, bytes.len())?;
     } else {
-        publish(&path, bytes)?;
+        if let Err(error) = publish(&path, bytes) {
+            // Another writer may have published the same immutable data first.
+            if !path.try_exists()? {
+                return Err(error);
+            }
+            checked(dir, &id, bytes.len())?;
+        }
     }
     Ok(id)
 }
 
 #[derive(Serialize, Deserialize)]
 struct Version {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     rebuild: bool,
     // Absolute byte offset and object id, in file order. All gaps follow the JSON line verbatim.
     parts: Vec<(usize, String)>,
+}
+
+// Legacy records combine a commit and snapshot. Their snapshot ID is the record ID.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Commit {
+    pub format: u32,
+    pub snapshot: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub unix_ms: u128,
+    pub description: String,
+    pub label: Option<String>,
+    pub rebuild: bool,
 }
 
 fn decode(record: &[u8]) -> Result<(Version, &[u8])> {
@@ -104,7 +128,7 @@ pub struct Store<'a>(pub &'a Path);
 
 impl Store<'_> {
     pub fn init(&self) -> Result<()> {
-        for name in ["objects", "versions"] {
+        for name in ["objects", "versions", "snapshots"] {
             fs::create_dir_all(self.0.join(name))?;
         }
         Ok(())
@@ -114,6 +138,52 @@ impl Store<'_> {
         checked(&self.0.join("versions"), id, MAX + HEADER)
     }
 
+    pub fn commit(&self, id: &str) -> Result<Commit> {
+        let bytes = self.record(id)?;
+        if bytes.contains(&b'\n') {
+            let (old, _) = decode(&bytes)?;
+            if old.format.is_some() {
+                return Err("unsupported legacy history header".into());
+            }
+            return Ok(Commit {
+                format: 0,
+                snapshot: id.into(),
+                parents: old.parent.into_iter().collect(),
+                author: String::new(),
+                unix_ms: 0,
+                description: old.label.clone().unwrap_or_default(),
+                label: old.label,
+                rebuild: old.rebuild,
+            });
+        }
+        let commit: Commit = serde_json::from_slice(&bytes)?;
+        if commit.format != 1 || commit.parents.len() > 2 {
+            return Err("unsupported commit".into());
+        }
+        Ok(commit)
+    }
+
+    pub fn record_commit(&self, snapshot: &str, parents: &[&str], description: &str, label: Option<&str>, rebuild: bool) -> Result<String> {
+        let author = std::env::var("HISTORY_AUTHOR").unwrap_or_else(|_| "local".into());
+        if parents.len() > 2 || description.trim().is_empty() || description.len() > 1024 || author.trim().is_empty() || author.len() > 256 {
+            return Err("invalid commit metadata".into());
+        }
+        for parent in parents {
+            self.commit(parent)?;
+        }
+        let commit = Commit {
+            format: 1,
+            snapshot: snapshot.into(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+            author,
+            unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
+            description: description.into(),
+            label: label.map(String::from),
+            rebuild,
+        };
+        put(&self.0.join("versions"), &serde_json::to_vec(&commit)?)
+    }
+
     pub fn list(&self, mut out: impl Write) -> Result<()> {
         for entry in fs::read_dir(self.0.join("versions"))? {
             let id = entry?.file_name().into_string().map_err(|_| "invalid filename")?;
@@ -121,8 +191,13 @@ impl Store<'_> {
                 continue; // An unpublished temporary file.
             }
             // Independent snapshots can still be restored even when their parent is unreadable.
-            let row = match self.record(&id).and_then(|bytes| decode(&bytes).map(|(v, _)| v)) {
-                Ok(v) => serde_json::json!({"id":id, "parent":v.parent, "label":v.label, "rebuild":v.rebuild}),
+            let row = match self.commit(&id) {
+                Ok(v) => {
+                    let mut row = serde_json::to_value(&v)?;
+                    row["id"] = id.into();
+                    row["parent"] = serde_json::to_value(v.parents.first())?;
+                    row
+                }
                 Err(error) => serde_json::json!({"id":id, "error":error.to_string()}),
             };
             writeln!(out, "{row}")?;
@@ -134,9 +209,11 @@ impl Store<'_> {
         if label.is_some_and(|s| s.len() > 256 || s.trim().is_empty() || rebuild) {
             return Err("a named version needs a full save and a label of 1–256 bytes".into());
         }
-        if let Some(id) = parent {
-            decode(&self.record(id)?)?;
-        }
+        let snapshot = self.snapshot(source, rebuild)?;
+        self.record_commit(&snapshot, parent.as_slice(), label.unwrap_or("Checkpoint"), label, rebuild)
+    }
+
+    pub fn snapshot(&self, source: &[u8], rebuild: bool) -> Result<String> {
         reader(source)?;
         let bytes = if rebuild { Cow::Owned(omit_cache(source)?) } else { Cow::Borrowed(source) };
         let mut archive = ZipArchive::new(Cursor::new(bytes.as_ref()))?;
@@ -151,7 +228,7 @@ impl Store<'_> {
         }
         ranges.sort_unstable();
         let objects = self.0.join("objects");
-        let mut version = Version { parent: parent.map(String::from), label: label.map(String::from), rebuild, parts: Vec::new() };
+        let mut version = Version { format: Some(1), parent: None, label: None, rebuild, parts: Vec::new() };
         let mut rest = Vec::new();
         let mut pos = 0;
         for (start, end) in ranges {
@@ -168,12 +245,16 @@ impl Store<'_> {
         record.push(b'\n');
         record.extend_from_slice(&rest);
         // Objects precede their references, so a failed save can't publish a partial version.
-        put(&self.0.join("versions"), &record)
+        put(&self.0.join("snapshots"), &record)
     }
 
     pub fn restore(&self, id: &str) -> Result<Vec<u8>> {
-        let record = self.record(id)?;
+        let commit = self.commit(id)?;
+        let record = if commit.format == 0 { self.record(id)? } else { checked(&self.0.join("snapshots"), &commit.snapshot, MAX + HEADER)? };
         let (version, mut rest) = decode(&record)?;
+        if version.format != (commit.format == 1).then_some(1) || version.rebuild != commit.rebuild {
+            return Err("unsupported or inconsistent snapshot".into());
+        }
         let mut bytes = Vec::new();
         for (start, key) in version.parts {
             let gap = start.checked_sub(bytes.len()).ok_or("overlapping parts")?;
@@ -205,6 +286,31 @@ mod tests {
         writer.part("cache/model.json", b"{}", true)?;
         writer.part("unknown/future", b"preserve", false)?;
         writer.finish().map_err(Into::into)
+    }
+
+    #[test]
+    fn legacy_parent_and_new_commits_share_exact_saves() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let bytes = package(b'0')?;
+        let mut old = br#"{"parent":null,"label":"old","rebuild":false,"parts":[]}
+"#
+        .to_vec();
+        old.extend(&bytes);
+        let id = put(&dir.path().join("versions"), &old)?;
+        assert_eq!(store.restore(&id)?, bytes);
+        let a = store.save(&bytes, Some(&id), Some("A"), false)?;
+        let b = store.save(&bytes, Some(&a), Some("B"), false)?;
+        assert_ne!(a, b);
+        assert_eq!(store.commit(&a)?.parents, [id]);
+        assert_eq!(store.commit(&a)?.snapshot, store.commit(&b)?.snapshot);
+        assert_eq!(store.restore(&b)?, bytes);
+        let mut future = store.commit(&b)?;
+        future.format = 2;
+        let bad = put(&dir.path().join("versions"), &serde_json::to_vec(&future)?)?;
+        assert!(store.restore(&bad).is_err());
+        Ok(())
     }
 
     #[test]
