@@ -21,7 +21,7 @@ const LIMITS: Limits = Limits {
     cancelled: None,
 };
 
-fn reader(bytes: &[u8]) -> Result<Reader<Cursor<&[u8]>>> {
+pub fn reader(bytes: &[u8]) -> Result<Reader<Cursor<&[u8]>>> {
     let source = Reader::new(Cursor::new(bytes), LIMITS)?;
     if !source.has_part("document.json") || !source.has_part("container.json") {
         return Err("expected a packaged SolidCraft design".into());

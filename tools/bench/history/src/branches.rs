@@ -64,6 +64,7 @@ impl Store<'_> {
     }
 
     fn start(&self, id: &str) -> Result<()> {
+        self.init()?; // A legacy store has no snapshots directory yet.
         self.full(id)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|e| e.to_string())?;
@@ -151,6 +152,13 @@ impl Store<'_> {
 
 pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
     match (cmd, args) {
+        ("compare", [a, b]) => println!("{}", crate::merge::compare(&store, a, b)?),
+        ("merge", [branch, a, source, b]) => {
+            store.editable(branch, a)?;
+            store.refs()?.check(source, b)?;
+            let bytes = crate::merge::merge(&store, a, b)?;
+            println!("{}", store.commit_file(branch, a, &bytes, &format!("Merge {source}"), Some((source, b)))?);
+        }
         ("init", [id]) => store.start(id)?,
         ("refs", []) => println!("{}", serde_json::to_string(&store.refs()?)?),
         ("branch" | "pin", [name, id]) => {
@@ -236,7 +244,7 @@ mod tests {
         run(Store(dir.path()), "revert", &["agent".into(), tip.clone(), root.clone()])?;
         let refs = store.refs()?;
         let restored = &refs.heads["agent"];
-        assert_eq!(store.commit(restored)?.parents, [tip.clone()]);
+        assert_eq!(store.commit(restored)?.parents, std::slice::from_ref(&tip));
         assert_eq!(store.restore(restored)?, bytes);
         assert_eq!(store.restore(&tip)?, package(b'1')?);
         assert_eq!(refs.design, design);
