@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-def workflow(bench, cli, work):
+def workflow(bench, cli, work, geometry=False):
     history = work / "history"
     env = dict(os.environ, HOME=str(work), SOLIDCRAFT_CLI=cli)
 
@@ -90,6 +90,13 @@ def workflow(bench, cli, work):
     assert call("checkout", "Main", result) == merged
     body, = json.loads(run(cli, "eval", result))["bodies"]
     assert body["closed"] and math.isclose(body["volume_mm3"], 12 * 20 * 8)
+    if geometry:
+        report = json.loads(call("geometry", root, merged))
+        assert not report["limited"] and not report["warnings"], report
+        change, = report["bodies"]
+        assert change["change"] == "changed", report
+        assert math.isclose(change["volume_a"], 10 * 20 * 5)
+        assert math.isclose(change["volume_b"], 12 * 20 * 8)
     reject("accept", "Main", merged, "height", tall)
     restored = call("revert", "width", merged, root)
     call("accept", "Main", merged, "width", restored)
@@ -102,4 +109,4 @@ def workflow(bench, cli, work):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        workflow(*sys.argv[1:], Path(directory))
+        workflow(*sys.argv[1:3], Path(directory), geometry=sys.argv[3:] == ["--geometry"])

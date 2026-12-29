@@ -111,7 +111,7 @@ impl Store<'_> {
         best.pop_first().ok_or_else(|| "unrelated histories".into())
     }
 
-    pub fn editable(&self, branch: &str, expected: &str) -> Result<()> {
+    fn editable(&self, branch: &str, expected: &str) -> Result<()> {
         if branch == MAIN {
             return Err("Main is protected; review a branch and fast-forward".into());
         }
@@ -132,7 +132,7 @@ impl Store<'_> {
     fn commit_file(&self, branch: &str, expected: &str, bytes: &[u8], description: &str) -> Result<String> {
         self.editable(branch, expected)?;
         let snapshot = self.snapshot(bytes, false)?;
-        let id = self.record_commit(&snapshot, &[expected], description, None, false, None)?;
+        let id = self.record_commit(&snapshot, &[expected], description, None, None)?;
         self.advance(branch, expected, None, &id)?;
         Ok(id)
     }
@@ -148,6 +148,25 @@ impl Store<'_> {
 
 pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
     match (cmd, args) {
+        #[cfg(feature = "solidcraft-engine")]
+        ("geometry", [a, b]) => {
+            let comparison = solidcraft_engine::version_compare::compare_design_bytes(
+                &store.restore(a)?,
+                &store.restore(b)?,
+                None,
+                std::time::Duration::from_secs(120),
+            )?;
+            // Keep the summary and any accuracy warnings. Display meshes stay out of the report.
+            println!(
+                "{}",
+                serde_json::json!({
+                    "left":a, "right":b, "bodies":comparison.bodies, "tolerance":comparison.tolerance,
+                    "limited":comparison.limited, "warnings":comparison.warnings
+                })
+            );
+        }
+        #[cfg(not(feature = "solidcraft-engine"))]
+        ("geometry", _) => return Err("geometry requires building with --features solidcraft-engine".into()),
         ("compare", [a, b]) => println!("{}", crate::merge::compare(&store, a, b)?),
         ("merge" | "pick", [branch, a, source, b, names @ ..]) if (cmd == "merge") == names.is_empty() => {
             store.editable(branch, a)?;
@@ -155,9 +174,9 @@ pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
             let bytes = crate::merge::merge(&store, a, b, names)?;
             let snapshot = store.snapshot(&bytes, false)?;
             let id = if names.is_empty() {
-                store.record_commit(&snapshot, &[a, b], &format!("Merge {source}"), None, false, None)?
+                store.record_commit(&snapshot, &[a, b], &format!("Merge {source}"), None, None)?
             } else {
-                store.record_commit(&snapshot, &[a], &format!("Pick {} from {source}", names.join(", ")), None, false, Some(b))?
+                store.record_commit(&snapshot, &[a], &format!("Pick {} from {source}", names.join(", ")), None, Some(b))?
             };
             store.advance(branch, a, Some((source, b)), &id)?;
             println!("{id}");
@@ -265,9 +284,9 @@ mod tests {
         let root = store.save(&bytes, None, Some("root"), false)?;
         let a = store.save(&bytes, Some(&root), Some("a"), false)?;
         let b = store.save(&bytes, Some(&root), Some("b"), false)?;
-        let snap = store.commit(&root)?.snapshot;
-        let x = store.record_commit(&snap, &[&a, &b], "x", None, false, None)?;
-        let y = store.record_commit(&snap, &[&b, &a], "y", None, false, None)?;
+        let snap = store.snapshot(&bytes, false)?;
+        let x = store.record_commit(&snap, &[&a, &b], "x", None, None)?;
+        let y = store.record_commit(&snap, &[&b, &a], "y", None, None)?;
         assert_eq!(store.base(&x, &b)?, b);
         assert!(store.base(&x, &y).is_err());
         Ok(())

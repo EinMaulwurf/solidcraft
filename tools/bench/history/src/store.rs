@@ -77,7 +77,7 @@ fn put(dir: &Path, bytes: &[u8]) -> Result<String> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Version {
+struct SnapshotHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     format: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,7 +105,7 @@ pub struct Commit {
     pub rebuild: bool,
 }
 
-fn decode(record: &[u8]) -> Result<(Version, &[u8])> {
+fn decode(record: &[u8]) -> Result<(SnapshotHeader, &[u8])> {
     let end = record.iter().take(HEADER).position(|b| *b == b'\n').ok_or("missing history header")?;
     let (header, bytes) = record.split_at(end);
     Ok((serde_json::from_slice(header)?, bytes.strip_prefix(b"\n").ok_or("missing delimiter")?))
@@ -124,6 +124,13 @@ pub(super) fn omit_cache(bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(out.finish()?.into_inner())
+}
+
+// Only a successfully written snapshot can be used to create a commit.
+// Preservation mode belongs to the snapshot. Pins are independent refs.
+pub struct Snapshot {
+    id: String,
+    rebuild: bool,
 }
 
 pub struct Store<'a>(pub &'a Path);
@@ -168,30 +175,32 @@ impl Store<'_> {
 
     pub fn record_commit(
         &self,
-        snapshot: &str,
+        snapshot: &Snapshot,
         parents: &[&str],
         description: &str,
         label: Option<&str>,
-        rebuild: bool,
         picked_from: Option<&str>,
     ) -> Result<String> {
         let author = std::env::var("HISTORY_AUTHOR").unwrap_or_else(|_| "local".into());
         if parents.len() > 2 || description.trim().is_empty() || description.len() > 1024 || author.trim().is_empty() || author.len() > 256 {
             return Err("invalid commit metadata".into());
         }
-        for parent in parents {
+        if picked_from.is_some() && parents.len() != 1 {
+            return Err("a pick must have one parent".into());
+        }
+        for parent in parents.iter().chain(picked_from.iter()) {
             self.commit(parent)?;
         }
         let commit = Commit {
             format: 1,
-            snapshot: snapshot.into(),
+            snapshot: snapshot.id.clone(),
             parents: parents.iter().map(|p| p.to_string()).collect(),
             picked_from: picked_from.map(String::from),
             author,
             unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
             description: description.into(),
             label: label.map(String::from),
-            rebuild,
+            rebuild: snapshot.rebuild,
         };
         put(&self.0.join("versions"), &serde_json::to_vec(&commit)?)
     }
@@ -222,10 +231,10 @@ impl Store<'_> {
             return Err("a named version needs a full save and a label of 1–256 bytes".into());
         }
         let snapshot = self.snapshot(source, rebuild)?;
-        self.record_commit(&snapshot, parent.as_slice(), label.unwrap_or("Checkpoint"), label, rebuild, None)
+        self.record_commit(&snapshot, parent.as_slice(), label.unwrap_or("Checkpoint"), label, None)
     }
 
-    pub fn snapshot(&self, source: &[u8], rebuild: bool) -> Result<String> {
+    pub fn snapshot(&self, source: &[u8], rebuild: bool) -> Result<Snapshot> {
         reader(source)?;
         let bytes = if rebuild { Cow::Owned(omit_cache(source)?) } else { Cow::Borrowed(source) };
         let mut archive = ZipArchive::new(Cursor::new(bytes.as_ref()))?;
@@ -240,7 +249,7 @@ impl Store<'_> {
         }
         ranges.sort_unstable();
         let objects = self.0.join("objects");
-        let mut version = Version { format: Some(1), parent: None, label: None, rebuild, parts: Vec::new() };
+        let mut version = SnapshotHeader { format: Some(1), parent: None, label: None, rebuild, parts: Vec::new() };
         let mut rest = Vec::new();
         let mut pos = 0;
         for (start, end) in ranges {
@@ -257,7 +266,7 @@ impl Store<'_> {
         record.push(b'\n');
         record.extend_from_slice(&rest);
         // Objects precede their references, so a failed save can't publish a partial version.
-        put(&self.0.join("snapshots"), &record)
+        Ok(Snapshot { id: put(&self.0.join("snapshots"), &record)?, rebuild })
     }
 
     pub fn restore(&self, id: &str) -> Result<Vec<u8>> {
