@@ -1,12 +1,12 @@
 //! An experiment on completed, local .sc saves. Never edit the original or extract ZIP paths.
 use crate::Result;
+use crate::publication::{create, sync_directory};
 use serde::{Deserialize, Serialize};
 use solidcraft_format::container::{Limits, Reader, digest};
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
-use tempfile::NamedTempFile;
 use zip::{ZipArchive, ZipWriter};
 
 const MAX: usize = 256 << 20;
@@ -40,12 +40,7 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 // Publish only complete files. A restore must never replace an existing design.
 pub fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut tmp = NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(path)?;
-    Ok(())
+    Ok(create(path, bytes)?)
 }
 
 fn checked(path: &Path, id: &str, limit: usize) -> Result<Vec<u8>> {
@@ -62,17 +57,16 @@ fn checked(path: &Path, id: &str, limit: usize) -> Result<Vec<u8>> {
 fn put(dir: &Path, bytes: &[u8]) -> Result<String> {
     let id = digest(bytes);
     let path = dir.join(&id);
-    if path.try_exists()? {
-        checked(dir, &id, bytes.len())?;
-    } else {
-        if let Err(error) = publish(&path, bytes) {
-            // Another writer may have published the same immutable data first.
-            if !path.try_exists()? {
-                return Err(error);
-            }
-            checked(dir, &id, bytes.len())?;
+    if !path.try_exists()? {
+        match create(&path, bytes) {
+            Ok(()) => return Ok(id),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
         }
     }
+    // A concurrent writer may have renamed the file but not yet synced the directory.
+    checked(dir, &id, bytes.len())?;
+    sync_directory(dir)?;
     Ok(id)
 }
 
@@ -140,6 +134,8 @@ impl Store<'_> {
         for name in ["objects", "versions", "snapshots"] {
             fs::create_dir_all(self.0.join(name))?;
         }
+        sync_directory(self.0)?;
+        sync_directory(crate::publication::parent(self.0))?;
         Ok(())
     }
 
@@ -300,10 +296,14 @@ pub(crate) mod tests {
     use solidcraft_format::container::Writer;
 
     pub(crate) fn package(value: u8) -> Result<Vec<u8>> {
+        package_with_blob(value, 7)
+    }
+
+    pub(crate) fn package_with_blob(value: u8, blob: u8) -> Result<Vec<u8>> {
         let mut writer = Writer::new(LIMITS);
         writer.part("document.json", &[value], true)?;
         writer.part("container.json", b"{}", false)?;
-        writer.part("blobs/shared.mesh", &[7; 50_000], false)?;
+        writer.part("blobs/shared.mesh", &[blob; 50_000], false)?;
         writer.part("cache/model.json", b"{}", true)?;
         writer.part("unknown/future", b"preserve", false)?;
         writer.finish().map_err(Into::into)

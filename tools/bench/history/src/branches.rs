@@ -4,9 +4,7 @@ use crate::store::{Store, publish, read};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
-use tempfile::NamedTempFile;
 
 const LIMIT: usize = 2 << 20;
 const MAIN: &str = "Main";
@@ -56,14 +54,7 @@ impl Store<'_> {
         if bytes.len() > LIMIT {
             return Err("too many refs".into());
         }
-        self.replace_refs(|file| file.write_all(&bytes))
-    }
-
-    fn replace_refs(&self, write: impl FnOnce(&mut NamedTempFile) -> std::io::Result<()>) -> Result<()> {
-        let mut tmp = NamedTempFile::new_in(self.0)?;
-        write(&mut tmp)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(self.0.join("refs.json"))?;
+        crate::publication::replace_refs(self.0, &bytes)?;
         Ok(())
     }
 
@@ -238,33 +229,66 @@ mod tests {
     use super::*;
     use crate::store::tests::package;
 
-    #[test]
-    fn unpublished_commits_and_partial_ref_writes_leave_old_heads_readable() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store(dir.path());
+    fn prepared(path: &Path) -> Result<String> {
+        let store = Store(path);
         store.init()?;
         let root = store.save(&package(b'0')?, None, Some("root"), false)?;
         store.start(&root)?;
-        run(Store(dir.path()), "branch", &["agent".into(), root.clone()])?;
-        // Simulate exit after writing a commit and part of the next refs file.
-        let next = store.save(&package(b'1')?, Some(&root), Some("candidate"), false)?;
-        let mut candidate = store.refs()?;
-        candidate.heads.insert("agent".into(), next.clone());
-        let bytes = serde_json::to_vec(&candidate)?;
-        let prefix = &bytes[..bytes.len() / 2];
-        std::fs::write(dir.path().join(".tmp-interrupted"), prefix)?;
-        let reopened = Store(dir.path());
-        reopened.refs()?.check("agent", &root)?;
-        let result = reopened.replace_refs(|tmp| {
-            tmp.write_all(prefix)?;
-            Err(std::io::ErrorKind::StorageFull.into())
-        });
-        assert!(result.is_err());
-        reopened.refs()?.check("agent", &root)?;
-        assert_eq!(reopened.restore(&root)?, package(b'0')?);
-        reopened.advance("agent", &root, None, &next)?;
-        reopened.refs()?.check("agent", &next)?;
-        reopened.refs()?.check(MAIN, &root)?;
+        run(Store(path), "branch", &["agent".into(), root.clone()])?;
+        Ok(root)
+    }
+
+    #[test]
+    fn failed_publication_keeps_complete_readable_heads() -> Result<()> {
+        use crate::publication::FAILURE;
+        let edited = crate::store::tests::package_with_blob(b'1', 8)?;
+        for target in ["objects", "snapshots", "versions", "refs.json"] {
+            for stage in ["write", "sync", "rename", "directory"] {
+                let dir = tempfile::tempdir()?;
+                let root = prepared(dir.path())?;
+                FAILURE.set(Some((dir.path().join(target), stage, false)));
+                let result = Store(dir.path()).commit_file("agent", &root, &edited, "candidate");
+                FAILURE.set(None);
+                assert!(result.is_err(), "{target} {stage}");
+                let reopened = Store(dir.path());
+                let refs = reopened.refs()?;
+                refs.check(MAIN, &root)?;
+                assert_eq!(reopened.restore(&root)?, package(b'0')?);
+                if target == "refs.json" && stage == "directory" {
+                    // The rename succeeded. Never claim the old head is still current.
+                    assert_eq!(reopened.restore(&refs.heads["agent"])?, edited);
+                } else {
+                    refs.check("agent", &root)?;
+                    let retry = reopened.commit_file("agent", &root, &edited, "retry")?;
+                    assert_eq!(reopened.restore(&retry)?, edited);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_writer_releases_lock_and_leaves_valid_refs() -> Result<()> {
+        const CHILD: &str = "HISTORY_TEST_INTERRUPT";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let store = Store(Path::new(&path));
+            let root = store.refs()?.heads[MAIN].clone();
+            crate::publication::FAILURE.set(Some((store.0.join("refs.json"), "rename", true)));
+            store.commit_file("agent", &root, &package(b'1')?, "interrupted")?;
+            return Err("interruption did not fire".into());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = prepared(dir.path())?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "branches::tests::interrupted_writer_releases_lock_and_leaves_valid_refs"])
+            .env(CHILD, dir.path())
+            .status()?;
+        assert_eq!(child.code(), Some(86));
+        let store = Store(dir.path());
+        store.refs()?.check("agent", &root)?;
+        let retry = store.commit_file("agent", &root, &package(b'2')?, "retry")?;
+        store.refs()?.check("agent", &retry)?;
+        assert_eq!(store.restore(&root)?, package(b'0')?);
         Ok(())
     }
 

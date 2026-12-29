@@ -31,7 +31,7 @@ Prioritize recovery before automatic capture or deletion. A synced file and an a
 
 ## Reliability and benchmarks
 
-- [ ] **Recovery.** Tests simulate a leftover temporary file and a partial refs write that returns StorageFull. Extend fault injection to object and snapshot writes, file sync and rename. Test real process interruption and directory durability.
+- [ ] **Recovery.** Fault tests now cover partial writes, file sync, rename and directory sync across objects, snapshots, commits and refs. A child exits holding the publication lock before replacing refs. Verify real power-loss behavior on disk and directory durability on other platforms.
 - [ ] **Retention.** Keep disposable autosaves separate from durable ancestry. Preserve merge bases, branch heads and pinned versions. Bound rolling checkpoints by bytes and test shared objects and damaged records before enabling deletion.
 - [ ] **File identity.** Define what happens on rename, move, copy and Save As, including a missing `.solidcraft/` folder.
 - [ ] **Growing designs.** Benchmark adding hundreds of features. The existing 200-edit test keeps feature count fixed.

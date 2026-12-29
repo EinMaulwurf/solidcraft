@@ -3,6 +3,7 @@
 mod bench;
 mod branches;
 mod merge;
+mod publication;
 mod store;
 
 use std::path::Path;
