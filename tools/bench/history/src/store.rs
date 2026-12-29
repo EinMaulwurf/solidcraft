@@ -1,0 +1,322 @@
+//! An experiment on completed, local .sc saves. Never edit the original or extract ZIP paths.
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use solidcraft_format::container::{Limits, Reader, digest};
+use std::borrow::Cow;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use tempfile::NamedTempFile;
+use zip::{ZipArchive, ZipWriter};
+
+const MAX: usize = 256 << 20;
+const HEADER: usize = 2 << 20;
+const SHARE: u64 = 16 << 10;
+const LIMITS: Limits = Limits {
+    max_entries: 65_534,
+    max_expanded: || 768 << 20,
+    part_limit: |_| 512 << 20,
+    level: |_, _| 1,
+    check_size: |n| if n <= MAX as u64 { Ok(()) } else { Err("file over 256 MiB".into()) },
+    cancelled: None,
+};
+
+fn reader(bytes: &[u8]) -> Result<Reader<Cursor<&[u8]>>> {
+    let source = Reader::new(Cursor::new(bytes), LIMITS)?;
+    if !source.has_part("document.json") || !source.has_part("container.json") {
+        return Err("expected a packaged SolidCraft design".into());
+    }
+    Ok(source)
+}
+
+pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err("file exceeds benchmark limit".into());
+    }
+    Ok(bytes)
+}
+
+// Publish only complete files. A restore must never replace an existing design.
+pub fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn checked(path: &Path, id: &str, limit: usize) -> Result<Vec<u8>> {
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid object id".into());
+    }
+    let bytes = read(&path.join(id), limit)?;
+    if digest(&bytes) != id {
+        return Err("damaged history object".into());
+    }
+    Ok(bytes)
+}
+
+fn put(dir: &Path, bytes: &[u8]) -> Result<String> {
+    let id = digest(bytes);
+    let path = dir.join(&id);
+    if path.try_exists()? {
+        checked(dir, &id, bytes.len())?;
+    } else {
+        publish(&path, bytes)?;
+    }
+    Ok(id)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Version {
+    parent: Option<String>,
+    label: Option<String>,
+    rebuild: bool,
+    // Absolute byte offset and object id, in file order. All gaps follow the JSON line verbatim.
+    parts: Vec<(usize, String)>,
+}
+
+fn decode(record: &[u8]) -> Result<(Version, &[u8])> {
+    let end = record.iter().take(HEADER).position(|b| *b == b'\n').ok_or("missing history header")?;
+    let (header, bytes) = record.split_at(end);
+    Ok((serde_json::from_slice(header)?, bytes.strip_prefix(b"\n").ok_or("missing delimiter")?))
+}
+
+pub(super) fn omit_cache(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut source = ZipArchive::new(Cursor::new(bytes))?;
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut budget = bytes.len() as u64;
+    for index in 0..source.len() {
+        let file = source.by_index_raw(index)?;
+        // Even aliased entries must never cause unbounded copies of the same compressed bytes.
+        budget = budget.checked_sub(file.compressed_size()).ok_or("impossible compressed size")?;
+        if !file.name()?.starts_with("cache/") {
+            out.raw_copy_file(file)?;
+        }
+    }
+    Ok(out.finish()?.into_inner())
+}
+
+pub struct Store<'a>(pub &'a Path);
+
+impl Store<'_> {
+    pub fn init(&self) -> Result<()> {
+        for name in ["objects", "versions"] {
+            fs::create_dir_all(self.0.join(name))?;
+        }
+        Ok(())
+    }
+
+    fn record(&self, id: &str) -> Result<Vec<u8>> {
+        checked(&self.0.join("versions"), id, MAX + HEADER)
+    }
+
+    pub fn list(&self, mut out: impl Write) -> Result<()> {
+        for entry in fs::read_dir(self.0.join("versions"))? {
+            let id = entry?.file_name().into_string().map_err(|_| "invalid filename")?;
+            if id.starts_with('.') {
+                continue; // An unpublished temporary file.
+            }
+            // Independent snapshots can still be restored even when their parent is unreadable.
+            let row = match self.record(&id).and_then(|bytes| decode(&bytes).map(|(v, _)| v)) {
+                Ok(v) => serde_json::json!({"id":id, "parent":v.parent, "label":v.label, "rebuild":v.rebuild}),
+                Err(error) => serde_json::json!({"id":id, "error":error.to_string()}),
+            };
+            writeln!(out, "{row}")?;
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, source: &[u8], parent: Option<&str>, label: Option<&str>, rebuild: bool) -> Result<String> {
+        if label.is_some_and(|s| s.len() > 256 || s.trim().is_empty() || rebuild) {
+            return Err("a named version needs a full save and a label of 1–256 bytes".into());
+        }
+        if let Some(id) = parent {
+            decode(&self.record(id)?)?;
+        }
+        reader(source)?;
+        let bytes = if rebuild { Cow::Owned(omit_cache(source)?) } else { Cow::Borrowed(source) };
+        let mut archive = ZipArchive::new(Cursor::new(bytes.as_ref()))?;
+        let mut ranges = Vec::new();
+        for index in 0..archive.len() {
+            let file = archive.by_index_raw(index)?;
+            if file.compressed_size() >= SHARE {
+                let start = file.data_start().ok_or("missing ZIP offset")?;
+                let end = start.checked_add(file.compressed_size()).ok_or("invalid ZIP size")?;
+                ranges.push((usize::try_from(start)?, usize::try_from(end)?));
+            }
+        }
+        ranges.sort_unstable();
+        let objects = self.0.join("objects");
+        let mut version = Version { parent: parent.map(String::from), label: label.map(String::from), rebuild, parts: Vec::new() };
+        let mut rest = Vec::new();
+        let mut pos = 0;
+        for (start, end) in ranges {
+            rest.extend_from_slice(bytes.get(pos..start).ok_or("overlapping ZIP entries")?);
+            let id = put(&objects, bytes.get(start..end).ok_or("truncated ZIP entry")?)?;
+            version.parts.push((start, id));
+            pos = end;
+        }
+        rest.extend_from_slice(bytes.get(pos..).ok_or("truncated ZIP")?);
+        let mut record = serde_json::to_vec(&version)?;
+        if record.len() >= HEADER || bytes.len() > MAX {
+            return Err("version too large".into());
+        }
+        record.push(b'\n');
+        record.extend_from_slice(&rest);
+        // Objects precede their references, so a failed save can't publish a partial version.
+        put(&self.0.join("versions"), &record)
+    }
+
+    pub fn restore(&self, id: &str) -> Result<Vec<u8>> {
+        let record = self.record(id)?;
+        let (version, mut rest) = decode(&record)?;
+        let mut bytes = Vec::new();
+        for (start, key) in version.parts {
+            let gap = start.checked_sub(bytes.len()).ok_or("overlapping parts")?;
+            let (prefix, tail) = rest.split_at_checked(gap).ok_or("truncated version")?;
+            let limit = MAX.checked_sub(start).ok_or("version too large")?;
+            bytes.extend_from_slice(prefix);
+            bytes.extend(checked(&self.0.join("objects"), &key, limit)?);
+            rest = tail;
+        }
+        if rest.len() > MAX - bytes.len() {
+            return Err("version too large".into());
+        }
+        bytes.extend_from_slice(rest);
+        reader(&bytes)?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_format::container::Writer;
+
+    fn package(value: u8) -> Result<Vec<u8>> {
+        let mut writer = Writer::new(LIMITS);
+        writer.part("document.json", &[value], true)?;
+        writer.part("container.json", b"{}", false)?;
+        writer.part("blobs/shared.mesh", &[7; 50_000], false)?;
+        writer.part("cache/model.json", b"{}", true)?;
+        writer.part("unknown/future", b"preserve", false)?;
+        writer.finish().map_err(Into::into)
+    }
+
+    #[test]
+    fn siblings_share_one_payload_and_restore_without_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let root = store.save(&package(b'0')?, None, Some("Base"), false)?;
+        let a = store.save(&package(b'1')?, Some(&root), Some("A"), false)?;
+        let b = store.save(&package(b'2')?, Some(&root), None, true)?;
+        assert_eq!(fs::read_dir(dir.path().join("objects"))?.count(), 1);
+        assert_eq!(store.restore(&root)?, package(b'0')?);
+        fs::remove_file(dir.path().join("versions").join(root))?;
+        assert_eq!(store.restore(&a)?, package(b'1')?);
+        let rebuilt = store.restore(&b)?;
+        let mut doc = reader(&rebuilt)?;
+        assert!(!doc.has_part("cache/model.json"));
+        assert_eq!(doc.limited_part("document.json", 10)?, b"2");
+        assert_eq!(doc.limited_part("unknown/future", 10)?, b"preserve");
+        assert_eq!(doc.limited_part("blobs/shared.mesh", 50_000)?, vec![7; 50_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_record_does_not_hide_its_neighbors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let root = store.save(&package(b'0')?, None, Some("Base"), false)?;
+        let middle = store.save(&package(b'1')?, Some(&root), None, true)?;
+        let tip = store.save(&package(b'2')?, Some(&middle), Some("Tip"), false)?;
+        fs::write(dir.path().join("versions").join(&middle), b"truncated")?;
+
+        let mut out = Vec::new();
+        store.list(&mut out)?;
+        let rows = serde_json::Deserializer::from_slice(&out).into_iter::<serde_json::Value>().collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|r| r["id"] == root && r["label"] == "Base"));
+        assert!(rows.iter().any(|r| r["id"] == middle && r["error"].is_string()));
+        assert!(rows.iter().any(|r| r["id"] == tip && r["parent"] == middle && r["label"] == "Tip"));
+        assert!(store.restore(&middle).is_err());
+        assert_eq!(store.restore(&root)?, package(b'0')?);
+        assert_eq!(store.restore(&tip)?, package(b'2')?);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_parts_are_never_reused_or_restored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let file = package(b'1')?;
+        let id = store.save(&file, None, Some("A"), false)?;
+        let object = dir.path().join("objects").join(digest(&[7; 50_000]));
+        fs::write(&object, [8; 50_000])?;
+        assert!(store.restore(&id).is_err());
+        assert!(store.save(&file, Some(&id), Some("B"), false).is_err());
+        assert_eq!(fs::read_dir(dir.path().join("versions"))?.count(), 1);
+        fs::remove_file(object)?;
+        assert!(store.restore(&id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_inputs_and_existing_destinations_are_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let file = package(b'1')?;
+        assert!(store.save(b"oops", None, None, true).is_err());
+        assert!(store.save(&file, Some("../x"), None, true).is_err());
+        assert!(store.save(&file, None, Some("Named"), true).is_err());
+        let target = dir.path().join("original.sc");
+        publish(&target, &file)?;
+        assert!(publish(&target, b"overwrite").is_err());
+        assert_eq!(read(&target, MAX)?, file);
+        Ok(())
+    }
+
+    #[test]
+    fn check_tracked_packages() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let files = std::process::Command::new("git").current_dir(&root).args(["ls-files", "-z", "*.sc", "*.solidcraft"]).output()?;
+        assert!(files.status.success());
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let mut count = 0;
+        for path in std::str::from_utf8(&files.stdout)?.split_terminator('\0') {
+            let bytes = read(&root.join(path), MAX)?;
+            if !solidcraft_format::container::is_container(&bytes) {
+                continue;
+            }
+            let mut original = reader(&bytes)?;
+            let id = store.save(&bytes, None, Some("Saved"), false)?;
+            assert!(store.restore(&id)? == bytes, "{path}");
+            let id = store.save(&bytes, None, None, true)?;
+            let restored = store.restore(&id)?;
+            let mut stripped = reader(&restored)?;
+            let mut expected = original.part_names();
+            expected.retain(|name| !name.starts_with("cache/"));
+            let mut got = stripped.part_names();
+            expected.sort();
+            got.sort();
+            assert_eq!(expected, got, "{path}");
+            for name in expected {
+                assert!(original.limited_part(&name, MAX)? == stripped.limited_part(&name, MAX)?, "{path} {name}");
+            }
+            count += 1;
+        }
+        assert!(count > 0);
+        eprintln!("checked {count} tracked packages");
+        Ok(())
+    }
+}
