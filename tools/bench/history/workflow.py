@@ -104,6 +104,8 @@ def workflow(bench, cli, work, geometry=False):
     assert call("checkout", "Main", copy) == restored
     assert copy.read_bytes() == original.read_bytes()
     assert refs()["pins"]["Original"] == root
+    report = json.loads(call("verify"))
+    assert not report["errors"] and report["refs"] == refs()
     print("Verified protected Main, independent edits, refusals, 1,920 mm³ merge and exact restore.")
 
 

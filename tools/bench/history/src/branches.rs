@@ -75,6 +75,50 @@ impl Store<'_> {
         self.restore(id)
     }
 
+    // Capture one consistent set of roots. Immutable history can then be checked
+    // without holding the writer lock. Pick provenance matters for retention
+    // even though it must not participate in merge-base selection.
+    fn verify(&self) -> Result<serde_json::Value> {
+        let refs = self.refs()?;
+        let mut pending = refs.heads.values().chain(refs.pins.values()).cloned().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        let mut verified = BTreeSet::new();
+        let mut errors = BTreeMap::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if seen.len() > 100_000 {
+                return Err("history traversal limit reached".into());
+            }
+            let commit = match self.commit(&id) {
+                Ok(commit) => commit,
+                Err(error) => {
+                    errors.insert(id, error.to_string());
+                    continue;
+                }
+            };
+            pending.extend(commit.parents);
+            pending.extend(commit.picked_from);
+            // An exact save and a checkpoint with mismatched flags must never
+            // validate one another just because their records name the same bytes.
+            let key = (commit.format, commit.snapshot, commit.rebuild);
+            if !verified.contains(&key) {
+                match self.restore(&id) {
+                    Ok(_) => {
+                        verified.insert(key);
+                    }
+                    Err(error) => {
+                        errors.insert(id, error.to_string());
+                    }
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "refs":refs, "visited":seen.len(), "verified_snapshots":verified.len(),"errors":errors
+        }))
+    }
+
     fn ancestors(&self, tip: &str) -> Result<BTreeSet<String>> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![tip.to_owned()];
@@ -177,6 +221,13 @@ pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
             println!("{id}");
         }
         ("init", [id]) => store.start(id)?,
+        ("verify", []) => {
+            let report = store.verify()?;
+            println!("{report}");
+            if report["errors"] != serde_json::json!({}) {
+                return Err("history verification failed".into());
+            }
+        }
         ("refs", []) => println!("{}", serde_json::to_string(&store.refs()?)?),
         ("branch" | "pin", [name, id]) => {
             store.full(id)?;
@@ -236,6 +287,34 @@ mod tests {
         store.start(&root)?;
         run(Store(path), "branch", &["agent".into(), root.clone()])?;
         Ok(root)
+    }
+
+    #[test]
+    fn verify_checks_pins_and_pick_sources_and_continues_after_damage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = prepared(dir.path())?;
+        let store = Store(dir.path());
+        let pinned = store.save(&package(b'1')?, None, Some("independent"), false)?;
+        let source = store.save(&package(b'2')?, Some(&root), Some("source"), false)?;
+        let snapshot = store.snapshot(&package(b'3')?, false)?;
+        let pick = store.record_commit(&snapshot, &[&root], "pick", None, Some(&source))?;
+        store.update(|refs| {
+            refs.heads.insert("agent".into(), pick.clone());
+            refs.pins.insert("keep".into(), pinned.clone());
+            Ok(())
+        })?;
+        let clean = store.verify()?;
+        assert_eq!(clean["verified_snapshots"], 4);
+        std::fs::write(dir.path().join("snapshots").join(store.commit(&source)?.snapshot), b"bad")?;
+        std::fs::remove_file(dir.path().join("versions").join(&pinned))?;
+        let report = store.verify()?;
+        assert_eq!(report["visited"], 4);
+        assert_eq!(report["verified_snapshots"], 2);
+        assert!(report["errors"][&source].is_string());
+        assert!(report["errors"][&pinned].is_string());
+        assert_eq!(report["refs"], clean["refs"]);
+        assert_eq!(store.restore(&pick)?, package(b'3')?);
+        Ok(())
     }
 
     #[test]

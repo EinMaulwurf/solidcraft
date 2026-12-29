@@ -59,6 +59,7 @@ merged=$("$bench" merge history width "$a" height "$b")
 "$bench" compare history "$root" "$merged"
 "$bench" accept history Main "$root" width "$merged"
 "$bench" refs history
+"$bench" verify history
 "$bench" log history "$merged"
 restored=$("$bench" revert history width "$merged" "$root")
 "$bench" accept history Main "$merged" width "$restored"
@@ -66,6 +67,7 @@ restored=$("$bench" revert history width "$merged" "$root")
 
 - `checkout` creates a fresh copy and prints its expected head. Keep that ID with the workspace. A stale commit fails. The tool never rewrites an existing checkout, including after merge or revert.
 - `init` creates one design identity and protected Main at a full save. `branch` and `pin` take a reachable full commit. Pins are immutable. Only an explicit `accept` can advance Main. It checks both heads and requires the destination to be an ancestor of the reviewed source. Local protection prevents mistakes. Anyone with filesystem access can bypass it.
+- `verify DIR` captures the current refs and checks each reachable commit and snapshot, including both parents and pick sources. It verifies hashes and reconstructs packages without invoking the CAD engine. The JSON report lists errors by commit ID and the command exits unsuccessfully on damage. An unreadable commit can hide further ancestors. Detached saves and leftover files are outside this check. It never repairs or deletes files.
 - `log` emits the reachable graph as JSON lines in ID order. `base DIR A B` finds the unique latest common ancestor by ancestry. Unrelated or ambiguous histories fail. `revert` creates a child with the bytes of a full ancestor, preserving later work.
 - `compare` reports both sides against their base, keyed by parameter name and numeric feature ID. Concurrent additions with the same key are ambiguous. A null `merge_error` only means the expression plan passed. The engine can still reject the combination.
 - `merge` applies all incoming changes. Use `pick DIR TARGET EXPECTED SOURCE REVIEWED NAME [NAME ...]` to select incoming parameters. A pick records `picked_from` and only one parent so the rest of the source remains available for a later merge.
