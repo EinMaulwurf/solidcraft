@@ -55,6 +55,7 @@ h=$("$bench" checkout history height height/Block.sc)
 a=$("$bench" commit history width "$w" "Widen block" width/Block.sc)
 b=$("$bench" commit history height "$h" "Raise block" height/Block.sc)
 "$bench" compare history "$a" "$b"
+python3 "$lab/evaluate.py" --review "$bench" solidcraft-cli history "$a" "$b"
 merged=$("$bench" merge history width "$a" height "$b")
 "$bench" compare history "$root" "$merged"
 "$bench" accept history Main "$root" width "$merged"
@@ -74,7 +75,9 @@ restored=$("$bench" revert history width "$merged" "$root")
 - Merging accepts only edits to existing user parameter expressions in simple, self-contained designs. Both sides must preserve every other document field and order. Extra non-cache parts, changed metadata, incompatible formats, conflicting selected expressions and ambiguous identities fail closed. For disposable saves, design names are limited to letters, digits, spaces, underscores and hyphens (160 bytes). Document JSON is limited to 32 MiB.
 - A temporary CLI session opens the target without caches, runs a batch `parameters.change`, recomputes the timeline and requires a complete, sound `inspect.check_body` report. The resulting saved document must exactly match the planned JSON before publication. This deliberately rejects some valid designs, including ones that migrate on save. Use trusted standalone fixtures without external links. The CLI process is not sandboxed by the prototype.
 
-### Optional body comparison
+### Measured review and optional body comparison
+
+The `evaluate.py --review` command above extends the three-way diff with the CLI's body measurements and totals for the common base and both sides. A fresh CLI process evaluates each distinct save. It keeps body lists separate because names and positions in those lists can change independently. Equal volume alone does not establish that shapes match.
 
 Build with the repository engine to run `geometry DIR A B`. It calls `compare_design_bytes` on those two saved states with a 120-second limit. The report includes body changes and volumes, tolerance, warnings and any accuracy limit. It omits display meshes. The default lightweight build needs only the external CLI for merges.
 

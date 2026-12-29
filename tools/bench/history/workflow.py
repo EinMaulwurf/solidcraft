@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from evaluate import review
+
 
 def workflow(bench, cli, work, geometry=False):
     history = work / "history"
@@ -56,7 +58,9 @@ def workflow(bench, cli, work, geometry=False):
     wide = edit("width", "span=12 mm")
     tall = edit("height", "rise=8 mm")
     conflict = edit("other", "span=14 mm")
-    diff = json.loads(call("compare", wide, tall))
+    diff = review(bench, cli, history, wide, tall)
+    for side, volume in (("base", 10 * 20 * 5), ("left", 12 * 20 * 5), ("right", 10 * 20 * 8)):
+        assert math.isclose(diff["measurements"][side]["total"]["volume_mm3"], volume)
     assert diff["base"] == root and not diff["features"]
     assert {row["key"] for row in diff["params"]} == {"rise", "span"}
     assert json.loads(call("compare", wide, conflict))["params"][0]["conflict"]

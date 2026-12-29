@@ -21,8 +21,8 @@ The acceptance scenario in `workflow.py` branches from protected Main, compares 
 - [x] Version the history format. Separate immutable snapshots from commits with zero, one or two parent IDs, author, timestamp and description. Read existing single-parent records. Keep cache availability separate from retention.
 - [x] Give each design a stable ID. Add movable branch heads, pinned versions and a separate checkout per agent. Publish a head atomically only if it still points at the expected commit. Test two writers starting at the same head.
 - [x] Support history traversal, common ancestor lookup, protected branches, fast-forward and restore as a new commit. Local protection guards against accidents. Enforcing permissions across clients needs a trusted service.
-- [x] Compare parameters and features against a common base and flag ambiguous identities.
-- [ ] Verify the optional geometry command using the README build and `workflow.py --geometry` instructions. It calls `compare_design_bytes`. The engine build was still in progress at handoff.
+- [x] Compare parameters and features against a common base and flag ambiguous identities. Use `evaluate.py --review` for independent CLI measurements of the base and both tips.
+- [ ] Verify the optional geometry command using the README build and `workflow.py --geometry` instructions. It calls `compare_design_bytes`. Full builds were terminated with SIGTERM while compiling the engine on this machine, including a single-job retry with 256 codegen units. The lightweight CLI review path is tested separately.
 - [x] Demonstrate a three-way merge of independent edits to existing named parameters. Apply to a disposable copy through the engine, rebuild and validate, then publish with both parents. Refuse conflicts, unsupported changes and stale heads without moving the target. A partial cherry-pick records its source separately and keeps one parent.
 
 ## Next milestone
