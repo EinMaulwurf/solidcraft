@@ -24,7 +24,7 @@ These are file lengths, including history metadata, in decimal MB. The table bel
 3. **Restore safely.** Open a copy first. To replace the current state, preserve unsaved work as another full version, verify that the active revision is still the expected one, then apply the selected version as a new head. Keep named versions pinned. Bound temporary storage by bytes and delete shared objects only when no retained version needs them.
 4. **Use one command path for people and agents.** Expose save, list, compare and restore through engine commands with the existing MCP access limits. Defer merging, automatic retention rules and sync until the ownership and collaboration model is settled.
 
-The prototype implements local capture, parent links, listing and restore to a fresh path. UI, automatic capture, active branch pointers, file replacement, pruning and MCP integration remain proposals.
+These measurements describe the original combined-record store preserved in commit `de28d128c7`. The [headless branch prototype](README.md#review-and-merge-agent-work) now writes a separate commit and snapshot. See the [format 1 storage check](#format-1-storage-check) below. Timings still need a fresh benchmark.
 
 ## Why preserve the saved model?
 
@@ -103,3 +103,14 @@ In a separate CLI check of states 0, 1, 49, 100, 151, 199 and 200, every pair of
 | tenth | 1–40 | 7.6 (2.2–59.5) | 2.3 (1.2–4.7) |
 | tenth | 161–200 | 3.9 (2.5–35.6) | 2.2 (1.4–4.6) |
 | tenth | 1–200 | 4.1 (2.0–59.5) | 2.3 (1.2–171.0) |
+
+## Format 1 storage check
+
+I reran `depth` with the format 1 writer at `03631234d6` on the same saved 201 inputs, with the default author and 13-digit Unix millisecond timestamps. All four measured passes agreed on file lengths and allocated bytes. The benchmark checks each restore and includes detached commits, snapshots and shared objects. It excludes branch refs, working copies and directories. The build machine was busy, so this check makes no timing comparison.
+
+| Policy | Original bytes | Format 1 bytes | Original allocated bytes | Format 1 allocated bytes |
+|---|---:|---:|---:|---:|
+| Full | 31,386,799 | 31,424,674 | 32,743,424 | 33,566,720 |
+| Tenth | 11,924,062 | 11,961,676 | 13,234,176 | 14,057,472 |
+
+Separating commit metadata added 37,875 bytes for Full and 37,614 for Tenth. Both policies used **823,296 additional bytes of disk blocks**, exactly 201 × 4,096. Small commit files can cost more on disk than their JSON suggests. A future benchmark should compare packing small records against loose files, including the cost of recovery and independent reads. The separate snapshots already allow several commits to point at one identical saved state. All 201 inputs here were distinct, so this test captures none of that benefit.
