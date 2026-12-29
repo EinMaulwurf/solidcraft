@@ -1,0 +1,264 @@
+//! One local design per refs file. Only publication takes the lock, never CAD evaluation.
+use crate::Result;
+use crate::store::{Store, publish, read};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use tempfile::NamedTempFile;
+
+const LIMIT: usize = 2 << 20;
+const MAIN: &str = "Main";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refs {
+    format: u32,
+    design: String,
+    heads: BTreeMap<String, String>,
+    pins: BTreeMap<String, String>,
+}
+
+impl Refs {
+    fn check(&self, branch: &str, expected: &str) -> Result<()> {
+        if self.heads.get(branch).map(String::as_str) != Some(expected) {
+            return Err(format!("missing or stale branch {branch}").into());
+        }
+        Ok(())
+    }
+}
+
+fn insert(map: &mut BTreeMap<String, String>, name: &str, id: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > 256 || map.contains_key(name) {
+        return Err("invalid or duplicate name".into());
+    }
+    map.insert(name.into(), id.into());
+    Ok(())
+}
+
+impl Store<'_> {
+    fn refs(&self) -> Result<Refs> {
+        let refs: Refs = serde_json::from_slice(&read(&self.0.join("refs.json"), LIMIT)?)?;
+        if refs.format != 1 || !refs.heads.contains_key(MAIN) {
+            return Err("invalid or unsupported refs".into());
+        }
+        Ok(refs)
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Refs) -> Result<()>) -> Result<()> {
+        // A separate stable inode survives atomic replacement of refs.json.
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.0.join("refs.lock"))?;
+        lock.lock()?;
+        let mut refs = self.refs()?;
+        change(&mut refs)?;
+        let bytes = serde_json::to_vec(&refs)?;
+        if bytes.len() > LIMIT {
+            return Err("too many refs".into());
+        }
+        let mut tmp = NamedTempFile::new_in(self.0)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.0.join("refs.json"))?;
+        Ok(())
+    }
+
+    fn start(&self, id: &str) -> Result<()> {
+        self.full(id)?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+        let design = format!("{:032x}", u128::from_le_bytes(random));
+        let refs = Refs { format: 1, design, heads: BTreeMap::from([(MAIN.into(), id.into())]), pins: BTreeMap::new() };
+        publish(&self.0.join("refs.json"), &serde_json::to_vec(&refs)?)
+    }
+
+    fn full(&self, id: &str) -> Result<Vec<u8>> {
+        if self.commit(id)?.rebuild {
+            return Err("requires a full save".into());
+        }
+        self.restore(id)
+    }
+
+    fn ancestors(&self, tip: &str) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![tip.to_owned()];
+        while let Some(id) = pending.pop() {
+            if seen.insert(id.clone()) {
+                if seen.len() > 100_000 {
+                    return Err("history traversal limit reached".into());
+                }
+                pending.extend(self.commit(&id)?.parents);
+            }
+        }
+        Ok(seen)
+    }
+
+    pub fn base(&self, a: &str, b: &str) -> Result<String> {
+        let left = self.ancestors(a)?;
+        let right = self.ancestors(b)?;
+        // Every parent of a common ancestor is common too. Remove all such parents
+        // to find the maximal common ancestors, independent of dates and distances.
+        let mut best: BTreeSet<_> = left.intersection(&right).cloned().collect();
+        for id in left.intersection(&right) {
+            for parent in self.commit(id)?.parents {
+                best.remove(&parent);
+            }
+        }
+        if best.len() > 1 {
+            return Err("multiple merge bases".into());
+        }
+        best.pop_first().ok_or_else(|| "unrelated histories".into())
+    }
+
+    pub fn editable(&self, branch: &str, expected: &str) -> Result<()> {
+        if branch == MAIN {
+            return Err("Main is protected; review a branch and fast-forward".into());
+        }
+        self.refs()?.check(branch, expected)
+    }
+
+    fn advance(&self, branch: &str, expected: &str, source: Option<(&str, &str)>, next: &str) -> Result<()> {
+        self.update(|refs| {
+            refs.check(branch, expected)?;
+            if let Some((name, id)) = source {
+                refs.check(name, id)?;
+            }
+            refs.heads.insert(branch.into(), next.into());
+            Ok(())
+        })
+    }
+
+    pub fn commit_file(&self, branch: &str, expected: &str, bytes: &[u8], description: &str, source: Option<(&str, &str)>) -> Result<String> {
+        self.editable(branch, expected)?;
+        let mut parents = vec![expected];
+        if let Some((_, id)) = source {
+            parents.push(id);
+        }
+        let snapshot = self.snapshot(bytes, false)?;
+        let id = self.record_commit(&snapshot, &parents, description, None, false)?;
+        self.advance(branch, expected, source, &id)?;
+        Ok(id)
+    }
+
+    fn accept(&self, branch: &str, expected: &str, from: &str, reviewed: &str) -> Result<()> {
+        if !self.ancestors(reviewed)?.contains(expected) {
+            return Err("not a fast-forward".into());
+        }
+        self.full(reviewed)?;
+        self.advance(branch, expected, Some((from, reviewed)), reviewed)
+    }
+}
+
+pub fn run(store: Store<'_>, cmd: &str, args: &[String]) -> Result<()> {
+    match (cmd, args) {
+        ("init", [id]) => store.start(id)?,
+        ("refs", []) => println!("{}", serde_json::to_string(&store.refs()?)?),
+        ("branch" | "pin", [name, id]) => {
+            store.full(id)?;
+            // Heads only advance, so reachable commits stay reachable while we lock.
+            let refs = store.refs()?;
+            if !refs.heads.values().any(|tip| tip == id) {
+                let mut found = false;
+                for tip in refs.heads.values() {
+                    if store.ancestors(tip)?.contains(id) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err("unknown design commit".into());
+                }
+            }
+            store.update(|refs| insert(if cmd == "pin" { &mut refs.pins } else { &mut refs.heads }, name, id))?;
+        }
+        ("checkout", [branch, file]) => {
+            let refs = store.refs()?;
+            let id = refs.heads.get(branch).ok_or("unknown branch")?;
+            publish(Path::new(file), &store.full(id)?)?;
+            println!("{id}");
+        }
+        ("commit", [branch, expected, description, file]) => {
+            println!("{}", store.commit_file(branch, expected, &read(Path::new(file), 256 << 20)?, description, None)?);
+        }
+        ("revert", [branch, expected, id]) => {
+            store.editable(branch, expected)?;
+            if !store.ancestors(expected)?.contains(id) {
+                return Err("not an ancestor".into());
+            }
+            println!("{}", store.commit_file(branch, expected, &store.full(id)?, &format!("Restore {id}"), None)?);
+        }
+        ("accept", [branch, expected, from, reviewed]) => store.accept(branch, expected, from, reviewed)?,
+        ("base", [a, b]) => println!("{}", store.base(a, b)?),
+        ("log", [id]) => {
+            for key in store.ancestors(id)? {
+                println!("{}", serde_json::json!({"id":key,"commit":store.commit(&key)?}));
+            }
+        }
+        _ => return Err("unknown history command or arguments; see tools/bench/history/README.md".into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::package;
+
+    #[test]
+    fn race_protection_pins_and_non_destructive_restore() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let bytes = package(b'0')?;
+        let root = store.save(&bytes, None, Some("root"), false)?;
+        store.start(&root)?;
+        let design = store.refs()?.design;
+        assert!(store.start(&root).is_err());
+        assert!(store.commit_file(MAIN, &root, &bytes, "direct", None).is_err());
+        run(Store(dir.path()), "branch", &["agent".into(), root.clone()])?;
+        run(Store(dir.path()), "pin", &["original".into(), root.clone()])?;
+        let barrier = std::sync::Barrier::new(2);
+        let write = |name: &str| {
+            barrier.wait();
+            store.commit_file("agent", &root, &bytes, name, None).map_err(|e| e.to_string())
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| write("one"));
+            (write("two"), other.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let winner = a.or(b)?;
+        store.refs()?.check("agent", &winner)?;
+        assert!(store.accept(MAIN, &root, "agent", &root).is_err());
+        store.accept(MAIN, &root, "agent", &winner)?;
+        let tip = store.commit_file("agent", &winner, &package(b'1')?, "edit", None)?;
+        assert!(store.accept(MAIN, &root, "agent", &tip).is_err());
+        run(Store(dir.path()), "revert", &["agent".into(), tip.clone(), root.clone()])?;
+        let refs = store.refs()?;
+        let restored = &refs.heads["agent"];
+        assert_eq!(store.commit(restored)?.parents, [tip.clone()]);
+        assert_eq!(store.restore(restored)?, bytes);
+        assert_eq!(store.restore(&tip)?, package(b'1')?);
+        assert_eq!(refs.design, design);
+        assert_eq!(refs.pins["original"], root);
+        assert!(run(Store(dir.path()), "pin", &["original".into(), tip]).is_err());
+        refs.check(MAIN, &winner)
+    }
+
+    #[test]
+    fn criss_cross_has_no_unique_base() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path());
+        store.init()?;
+        let bytes = package(b'0')?;
+        let root = store.save(&bytes, None, Some("root"), false)?;
+        let a = store.save(&bytes, Some(&root), Some("a"), false)?;
+        let b = store.save(&bytes, Some(&root), Some("b"), false)?;
+        let snap = store.commit(&root)?.snapshot;
+        let x = store.record_commit(&snap, &[&a, &b], "x", None, false)?;
+        let y = store.record_commit(&snap, &[&b, &a], "y", None, false)?;
+        assert_eq!(store.base(&x, &b)?, b);
+        assert!(store.base(&x, &y).is_err());
+        Ok(())
+    }
+}

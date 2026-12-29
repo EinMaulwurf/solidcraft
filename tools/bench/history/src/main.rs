@@ -1,6 +1,7 @@
 //! Local history experiment. Keep separate from the application and its saved file format.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 mod bench;
+mod branches;
 mod store;
 
 use std::path::Path;
@@ -24,6 +25,7 @@ fn main() -> Result<()> {
         }
         [cmd, dir] if cmd == "list" => Store(Path::new(dir)).list(std::io::stdout().lock())?,
         [cmd, dir, id, path] if cmd == "restore" => publish(Path::new(path), &Store(Path::new(dir)).restore(id)?)?,
+        [cmd, dir, rest @ ..] => branches::run(Store(Path::new(dir)), cmd, rest)?,
         _ => return Err(
             "use bench INPUT_DIR | depth INPUT_DIR | save DIR PARENT LABEL FILE | checkpoint DIR PARENT FILE | list DIR | restore DIR ID NEW_FILE"
                 .into(),

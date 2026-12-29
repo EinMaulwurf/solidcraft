@@ -274,11 +274,11 @@ impl Store<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use solidcraft_format::container::Writer;
 
-    fn package(value: u8) -> Result<Vec<u8>> {
+    pub(crate) fn package(value: u8) -> Result<Vec<u8>> {
         let mut writer = Writer::new(LIMITS);
         writer.part("document.json", &[value], true)?;
         writer.part("container.json", b"{}", false)?;

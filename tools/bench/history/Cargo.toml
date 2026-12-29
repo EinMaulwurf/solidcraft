@@ -7,8 +7,10 @@ publish = false
 [workspace]
 
 [dependencies]
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+solidcraft-engine = { path = "../../../crates/engine", default-features = false, features = ["solidcore"], optional = true }
 solidcraft-format = { path = "../../../crates/format" }
 tempfile = "3.27"
 zip = { version = "9", default-features = false, features = ["deflate"] }
