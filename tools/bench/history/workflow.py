@@ -96,11 +96,15 @@ def workflow(bench, cli, work, geometry=False):
     assert body["closed"] and math.isclose(body["volume_mm3"], 12 * 20 * 8)
     if geometry:
         report = json.loads(call("geometry", root, merged))
+        assert (report["left"], report["right"]) == (root, merged), report
         assert not report["limited"] and not report["warnings"], report
+        assert len(report["bodies"]) == 1, report
         change, = report["bodies"]
         assert change["change"] == "changed", report
-        assert math.isclose(change["volume_a"], 10 * 20 * 5)
-        assert math.isclose(change["volume_b"], 12 * 20 * 8)
+        assert math.isclose(change["volume_a"], 10 * 20 * 5), report
+        assert math.isclose(change["volume_b"], 12 * 20 * 8), report
+        print(f"Geometry verified one changed body from {change['volume_a']:g} to "
+              f"{change['volume_b']:g} mm³ at {report['tolerance']:g} mm tolerance.")
     reject("accept", "Main", merged, "height", tall)
     restored = call("revert", "width", merged, root)
     call("accept", "Main", merged, "width", restored)

@@ -352,22 +352,40 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD) {
             let store = Store(Path::new(&path));
             let root = store.refs()?.heads[MAIN].clone();
-            crate::publication::FAILURE.set(Some((store.0.join("refs.json"), "rename", true)));
+            let stage = match std::env::var("HISTORY_TEST_STAGE")?.as_str() {
+                "rename" => "rename",
+                "directory" => "directory",
+                _ => return Err("unknown interruption stage".into()),
+            };
+            crate::publication::FAILURE.set(Some((store.0.join("refs.json"), stage, true)));
             store.commit_file("agent", &root, &package(b'1')?, "interrupted")?;
             return Err("interruption did not fire".into());
         }
-        let dir = tempfile::tempdir()?;
-        let root = prepared(dir.path())?;
-        let child = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "branches::tests::interrupted_writer_releases_lock_and_leaves_valid_refs"])
-            .env(CHILD, dir.path())
-            .status()?;
-        assert_eq!(child.code(), Some(86));
-        let store = Store(dir.path());
-        store.refs()?.check("agent", &root)?;
-        let retry = store.commit_file("agent", &root, &package(b'2')?, "retry")?;
-        store.refs()?.check("agent", &retry)?;
-        assert_eq!(store.restore(&root)?, package(b'0')?);
+        for stage in ["rename", "directory"] {
+            let dir = tempfile::tempdir()?;
+            let root = prepared(dir.path())?;
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "branches::tests::interrupted_writer_releases_lock_and_leaves_valid_refs"])
+                .env(CHILD, dir.path())
+                .env("HISTORY_TEST_STAGE", stage)
+                .status()?;
+            assert_eq!(child.code(), Some(86));
+            let store = Store(dir.path());
+            let refs = store.refs()?;
+            refs.check(MAIN, &root)?;
+            let head = &refs.heads["agent"];
+            if stage == "rename" {
+                assert_eq!(head, &root);
+            } else {
+                // The writer exited after replacement but before syncing the directory.
+                assert_eq!(store.restore(head)?, package(b'1')?);
+                assert!(store.commit_file("agent", &root, &package(b'2')?, "stale").is_err());
+            }
+            assert_eq!(store.verify()?["errors"], serde_json::json!({}));
+            let retry = store.commit_file("agent", head, &package(b'2')?, "retry")?;
+            store.refs()?.check("agent", &retry)?;
+            assert_eq!(store.restore(&root)?, package(b'0')?);
+        }
         Ok(())
     }
 

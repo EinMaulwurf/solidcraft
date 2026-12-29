@@ -12,7 +12,7 @@ Start with [README.md](README.md), [RESULTS.md](RESULTS.md) and [the user's benc
 
 The proposed `.solidcraft/` directory sits beside the working `.sc` file. The tool currently takes an explicit directory. Moving the file alone leaves history behind. Large identical compressed entries are shared by hash. No delta compression or replay is required. Preserve exact saves for named versions and pre-AI rollback points. Rebuildable checkpoints omit caches and can produce different geometry after kernel changes.
 
-Run the standalone tests, Clippy and `workflow.py` from the README. The package corpus currently covers 1,032 tracked saves. The published timings used an earlier checkout detailed in RESULTS.md. This checkout has a local toolchain under `target/history-lab/` (set `CARGO_HOME` to its `cargo` directory and `RUSTUP_HOME` to its `rustup` directory) and SolidCraft CLI 0.76.0 there.
+Run the standalone tests, Clippy and `workflow.py` from the README. The package corpus currently covers 1,032 tracked saves. See [the MacBook handoff](MACBOOK-HANDOFF.md) for the local toolchain and CLI paths.
 
 ## Headless branch milestone
 
@@ -22,7 +22,7 @@ The acceptance scenario in `workflow.py` branches from protected Main, compares 
 - [x] Give each design a stable ID. Add movable branch heads, pinned versions and a separate checkout per agent. Publish a head atomically only if it still points at the expected commit. Test two writers starting at the same head.
 - [x] Support history traversal, common ancestor lookup, protected branches, fast-forward and restore as a new commit. Local protection guards against accidents. Enforcing permissions across clients needs a trusted service.
 - [x] Compare parameters and features against a common base and flag ambiguous identities. Use `evaluate.py --review` for independent CLI measurements of the base and both tips.
-- [ ] Verify the optional geometry command using the README build and `workflow.py --geometry` instructions. It calls `compare_design_bytes`. Full builds were terminated with SIGTERM while compiling the engine on this machine, including a single-job retry with 256 codegen units. The lightweight CLI review path is tested separately.
+- [x] Verified `compare_design_bytes` with `workflow.py --geometry` on macOS 27.0.1 and CLI 0.77.0. One body changed from 1,000 to 1,920 mm³ with no warnings or accuracy limit.
 - [x] Demonstrate a three-way merge of independent edits to existing named parameters. Apply to a disposable copy through the engine, rebuild and validate, then publish with both parents. Refuse conflicts, unsupported changes and stale heads without moving the target. A partial cherry-pick records its source separately and keeps one parent.
 
 ## Next milestone
@@ -31,10 +31,10 @@ Prioritize recovery before automatic capture or deletion. A synced file and an a
 
 ## Reliability and benchmarks
 
-- [ ] **Recovery.** Fault tests now cover partial writes, file sync, rename and directory sync across objects, snapshots, commits and refs. A child exits holding the publication lock before replacing refs. Verify real power-loss behavior on disk and directory durability on other platforms.
+- [ ] **Recovery.** On macOS APFS, fault tests passed for partial writes, file sync, rename and directory sync across objects, snapshots, commits and refs. A child exits holding the publication lock immediately before or after replacing refs. Both cases passed, including stale retry rejection after replacement. Real power loss and directory durability on other platforms remain unverified.
 - [ ] **Retention.** Keep disposable autosaves separate from durable ancestry. Preserve merge bases, branch heads and pinned versions. Bound rolling checkpoints by bytes and test shared objects and damaged records before enabling deletion.
-- [ ] **File identity.** Define what happens on rename, move, copy and Save As, including a missing `.solidcraft/` folder.
-- [ ] **Growing designs.** Benchmark adding hundreds of features. The existing 200-edit test keeps feature count fixed.
+- [x] **File identity.** [Proposed rules](README.md#proposed-recovery-and-file-identity-rules) cover rename, move, copy, Save As and a missing sidecar. Automatic handling is deferred.
+- [x] **Growing designs.** [Measured 200 feature additions](RESULTS.md#growing-designs) alongside the existing fixed-feature benchmark.
 - [ ] **Small records.** Compare packed and loose commits after the [format 1 storage check](RESULTS.md#format-1-storage-check). Measure allocated bytes, recovery and read cost.
 - [ ] **Delta compression.** Compare against today's whole-part sharing on geometry-heavy edits. Measure storage, restore latency and damage from a missing base.
 

@@ -104,6 +104,18 @@ In a separate CLI check of states 0, 1, 49, 100, 151, 199 and 200, every pair of
 | tenth | 161–200 | 3.9 (2.5–35.6) | 2.2 (1.4–4.6) |
 | tenth | 1–200 | 4.1 (2.0–59.5) | 2.3 (1.2–171.0) |
 
+## Growing designs
+
+On Apple Silicon with macOS 27.0.1, APFS, Rust 1.100.1 release mode and CLI 0.77.0, the [growing series](README.md#repeat-the-200-edit-history-test) started with a 10 mm cube and added 200 separate cubes. All 201 saves had the expected feature count. CLI evaluation at edits 0, 10, 50, 100 and 200 confirmed the expected number of closed bodies, each 1,000 mm³. This tests independent additions. A tree with dependent features may behave differently.
+
+| Policy | File bytes | Allocated bytes | Median store ms, edits 1–40 | Median store ms, edits 161–200 | Median restore ms, edits 1–200 |
+|---|---:|---:|---:|---:|---:|
+| Separate saves | 33,474,946 | — | — | — | — |
+| Full | 33,569,307 | 35,590,144 | 23.1 | 39.5 | 9.0 |
+| Tenth | 4,275,798 | 5,554,176 | 15.5 | 16.1 | 8.0 |
+
+Full history cost 94,361 bytes more than separate saves. Keeping 21 exact saves and 180 rebuildable checkpoints reduced file bytes by 87.2%. The format 1 depth test used one warm-up and four measured passes per policy. All restores matched the expected full or cache-stripped bytes. Restore timing excludes opening and rebuilding. The earlier fixed-size measurements used different hardware and software, so their timings cannot isolate the effect of feature count.
+
 ## Format 1 storage check
 
 I reran `depth` with the format 1 writer at `03631234d6` on the same saved 201 inputs, with the default author and 13-digit Unix millisecond timestamps. All four measured passes agreed on file lengths and allocated bytes. The benchmark checks each restore and includes detached commits, snapshots and shared objects. It excludes branch refs, working copies and directories. The build machine was busy, so this check makes no timing comparison.

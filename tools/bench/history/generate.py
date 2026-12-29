@@ -11,9 +11,9 @@ def series(cli, directory, source, edits):
     directory.mkdir()
     recipe = {"commands": []}
     args = [cli, "run", "-", "--quiet", "--timings"]
-    if source.suffix == ".json":
+    if source is not None and source.suffix == ".json":
         recipe = json.loads(source.read_text())
-    else:
+    elif source is not None:
         args += ["--in", str(source)]
     digits = len(str(len(edits) - 1))
     for index, commands in enumerate(edits):
@@ -46,13 +46,26 @@ def long_series(cli, output):
     series(cli, output / "long", ROOT / "examples/perf/large-assembly.json", changes)
 
 
+def growing_series(cli, output):
+    # One initial box and 200 additions. Leave gaps so each feature creates a separate body.
+    changes = []
+    for i in range(201):
+        x, y = i % 15, i // 15
+        changes.append([{"command": "solid.box", "params": {
+            "corner": [12 * x, 12 * y, 0], "length": 10, "width": 10, "height": 10,
+            "name": f"Block {i}"}}])
+    series(cli, output / "growing", None, changes)
+
+
 def main(cli, output, mode="short"):
     output = Path(output).resolve()
     output.mkdir()
     if mode == "long":
         return long_series(cli, output)
+    if mode == "growing":
+        return growing_series(cli, output)
     if mode != "short":
-        raise ValueError("use short or long")
+        raise ValueError("use short, long or growing")
     scenario = ROOT / "crates/ui-egui/tests/scenarios/acceptance_sensor_enclosure.json"
     changes = []
     for step in json.loads(scenario.read_text()):

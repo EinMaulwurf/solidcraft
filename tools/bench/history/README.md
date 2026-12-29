@@ -34,7 +34,7 @@ The optional `checkpoint DIR PARENT FILE` command drops every `cache/` entry. **
 
 ## Review and merge agent work
 
-Run the complete scenario with Python 3.11+ and a trusted SolidCraft CLI (tested with 0.76.0). It creates a temporary history, generates actual saves, checks refusals and verifies the merged solid and the exact restored file.
+Run the complete scenario with Python 3.11+ and a trusted SolidCraft CLI (tested with 0.76.0 and 0.77.0). The CLI must support `inspect.check_body`. Version 0.73.0 lacks this command. The scenario creates a temporary history, generates actual saves, checks refusals and verifies the merged solid and the exact restored file.
 
 ```sh
 python3 "$lab/workflow.py" "$bench" solidcraft-cli
@@ -111,6 +111,16 @@ The input directories also contain the CLI command timings and warnings in `run.
 - The prototype reuses SolidCraft's container directory checks. It trusts the input save's meaning. Only SolidCraft can validate and evaluate the design. Hashes detect storage damage and do not authenticate the producer.
 - Immutable files publish without replacement. Writers lock a stable `refs.lock`, recheck expected heads, then replace `refs.json` atomically with a synced temporary file. This assumes cooperating local writers and a filesystem supporting locks and atomic rename. On Unix each publication also syncs its containing directory. Create the parent of the history directory first. Other platforms have no directory durability guarantee. If a directory sync fails after a rename, the new file can already be visible. Inspect `refs` before retrying. There is no automatic repair, garbage collection, expiry, external dependency capture or UI. Traversal stops at 100,000 commits and refs are limited to 2 MiB. A production store would need to address these limits. Paths and credentials never belong in shared benchmark data.
 
+## Proposed recovery and file identity rules
+
+The prototype still takes an explicit history directory. These rules describe future automatic capture.
+
+- A managed rename or move keeps the design ID and moves the history with the file. Verify the destination history and current save before retiring the source. If interrupted, preserve both copies and require an explicit choice before writing again.
+- Copy and Save As start independent histories with new design IDs, rooted at full saves. To continue the same history in a separate workspace, use a branch checkout. A filesystem copy of the entire directory duplicates the ID. Treat it as a replica and never combine divergent heads automatically.
+- If the sidecar is missing, open the design alone and pause capture. Allow explicit reattachment to a known history after checking its ID and comparing the saved bytes with the intended head. A mismatch needs review. A filename or identical file contents alone cannot prove identity. Starting fresh leaves any old history untouched.
+
+For retention, record deliberate detached saves as explicit roots before reporting success. Track in-progress writers separately until they publish or abandon their candidate under the refs lock. An interrupted writer, an older unclassified record or an unreadable record requires review. A failed head update alone cannot establish that its commit is disposable because another writer may reference the same content. Preserve both parents, pick sources and every shared object needed by retained snapshots. Keep rolling checkpoints outside durable ancestry. The current tool never deletes records.
+
 ## Repeat the 200-edit history test
 
 Use the same setup and a fresh output directory. The long sequence alternates hole and spacing edits in a single SolidCraft session. The depth test keeps all 201 states and compares full versions with one full version every ten edits. Each restore runs after the complete history has been written.
@@ -119,6 +129,14 @@ Use the same setup and a fresh output directory. The long sequence alternates ho
 python3 "$lab/generate.py" solidcraft-cli "$work/series" long
 "$bench" depth "$work/series/long" > "$work/depth.jsonl"
 python3 "$lab/summarize.py" "$work/depth.jsonl"
+```
+
+To measure a growing feature tree, start with one 10 mm cube and add 200 more in a grid with 2 mm gaps. Each save adds one feature and one body. Use the same storage policies and restore checks as the fixed-size assembly.
+
+```sh
+python3 "$lab/generate.py" solidcraft-cli "$work/grid" growing
+"$bench" depth "$work/grid/growing" > "$work/growing.jsonl"
+python3 "$lab/summarize.py" "$work/growing.jsonl"
 ```
 
 For the sampled CLI comparison, select the same seven inputs. This independently checks the retained ZIP entries and compares measured geometry on the same CLI build.
