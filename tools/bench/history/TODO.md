@@ -8,7 +8,7 @@ Design for automatic edit history, immutable named versions, editable branch wor
 
 ## Resume here
 
-Start with [README.md](README.md), [RESULTS.md](RESULTS.md) and [the user's benchmark comment](https://github.com/tangency-labs/solidcraft/issues/7733#issuecomment-8182680705). Check for new feedback. The prototype is committed on `prototype/design-history`. Commit `de28d128c7` preserves the old storage experiment. The fork is `origin` (EinMaulwurf), the project is `upstream`. Nothing has been pushed.
+Start with [README.md](README.md), [RESULTS.md](RESULTS.md) and [the user's benchmark comment](https://github.com/tangency-labs/solidcraft/issues/7733#issuecomment-8182680705). Check for new feedback. The prototype is committed on `prototype/design-history`. Commit `de28d128c7` preserves the old storage experiment. The fork is `origin` (EinMaulwurf), the project is `upstream`. See [MacBook handoff](MACBOOK-HANDOFF.md) for the fork and build steps.
 
 The proposed `.solidcraft/` directory sits beside the working `.sc` file. The tool currently takes an explicit directory. Moving the file alone leaves history behind. Large identical compressed entries are shared by hash. No delta compression or replay is required. Preserve exact saves for named versions and pre-AI rollback points. Rebuildable checkpoints omit caches and can produce different geometry after kernel changes.
 

@@ -4,21 +4,12 @@
 
 ## Get the branch
 
-The branch is `prototype/design-history`. It is committed locally and has not been pushed. It starts at `7bbbb50e66571664591eb22a28c14e55c6560fd2`. A normal clone of the fork alone will not contain this work.
-
-An incremental Git bundle is available on the Linux machine at `target/design-history.bundle`. Copy it to the MacBook. In a clean SolidCraft checkout containing the base commit, run the following, adjusting the bundle path as needed. If the branch already exists locally, inspect it before switching.
+In a clean SolidCraft checkout, fetch the branch from the fork. Its base is `7bbbb50e66571664591eb22a28c14e55c6560fd2`. If the branch already exists locally, inspect it before switching.
 
 ```sh
-git bundle verify ~/Downloads/design-history.bundle
-git fetch ~/Downloads/design-history.bundle refs/heads/prototype/design-history:refs/heads/prototype/design-history
-git switch prototype/design-history
+git fetch https://github.com/EinMaulwurf/solidcraft.git prototype/design-history
+git switch -c prototype/design-history FETCH_HEAD
 git status -sb
-```
-
-If the bundle needs regenerating, run this in the Linux checkout.
-
-```sh
-git bundle create target/design-history.bundle prototype/design-history ^7bbbb50e66571664591eb22a28c14e55c6560fd2
 ```
 
 ## Run from the repository root
